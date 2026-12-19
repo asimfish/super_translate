@@ -220,46 +220,56 @@ class CachedTranslator(Translator):
             self.wrapped.quality_retry = bool(value)
 
     def translate_batch(self, texts: Sequence[str]) -> List[str]:
-        missing: List[str] = []
-        for text in texts:
-            key = cache_key(text)
-            cached = self.cache.get(key)
-            if cached is None:
-                missing.append(text)
-            elif not placeholders_preserved(text, cached):
-                self.cache.pop(key, None)
-                missing.append(text)
+        keys = [cache_key(text) for text in texts]
+        resolved: Dict[str, str] = {}
+        missing: Dict[str, str] = {}
+        with self._write_lock:
+            for key, text in zip(keys, texts):
+                cached = self.cache.get(key)
+                if cached is not None and placeholders_preserved(text, cached):
+                    resolved[key] = cached
+                else:
+                    self.cache.pop(key, None)
+                    missing[key] = text
 
         if missing:
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
             batch_size = int(getattr(self.wrapped, "batch_size", len(missing)))
             max_chars = int(
-                getattr(self.wrapped, "max_batch_chars", sum(len(text) for text in missing) or 1)
+                getattr(
+                    self.wrapped, "max_batch_chars",
+                    sum(len(text) for text in missing.values()) or 1,
+                )
             )
-            for chunk in chunked_by_size(missing, batch_size, max_chars):
+            for chunk in chunked_by_size(list(missing.values()), batch_size, max_chars):
                 translations, fallback_indexes = (
                     self._translate_chunk_preserving_placeholders(chunk)
                 )
                 with self._write_lock, self.cache_file.open("a", encoding="utf-8") as handle:
+                    persisted: Dict[str, str] = {}
                     for index, (source, translation) in enumerate(
                         zip(chunk, translations)
                     ):
                         key = cache_key(source)
-                        self.cache[key] = translation
+                        existing = self.cache.get(key)
+                        if existing is not None and placeholders_preserved(source, existing):
+                            resolved[key] = existing
+                            continue
+                        resolved[key] = translation
+                        if index in fallback_indexes:
+                            # Keep untranslated source local to this render.
+                            continue
                         record = {
                             "key": key,
                             "source": source,
                             "translation": translation,
                         }
-                        if index in fallback_indexes:
-                            # Leave the source available for this render only.
-                            # Future retries must reach the supplier again.
-                            continue
-                        handle.write(
-                            json.dumps(record, ensure_ascii=False) + "\n"
-                        )
+                        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+                        persisted[key] = translation
+                    handle.flush()
+                    self.cache.update(persisted)
 
-        return [self.cache[cache_key(text)] for text in texts]
+        return [resolved[key] for key in keys]
 
     def _translate_chunk_preserving_placeholders(
         self, chunk: Sequence[str]

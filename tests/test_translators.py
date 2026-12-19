@@ -1,7 +1,9 @@
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 from pdf_zh_translator.cli import build_parser
@@ -24,6 +26,29 @@ from pdf_zh_translator.translators import (
     placeholders_preserved,
     translation_array_prompt_with_types,
 )
+
+
+def test_cached_translator_returns_first_persisted_result_for_duplicate_inputs(tmp_path):
+    barrier = Barrier(2)
+
+    class OverlappingSupplier(Translator):
+        def translate_batch(self, texts):
+            assert list(texts) == ["same source"]
+            result = str(barrier.wait(timeout=5))
+            return [result]
+
+    cache_file = tmp_path / "cache.jsonl"
+    cached = CachedTranslator(OverlappingSupplier(), cache_file)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [
+            pool.submit(cached.translate_batch, ["same source", "same source"])
+            for _ in range(2)
+        ]
+        first, second = [task.result(timeout=8) for task in tasks]
+
+    rows = [json.loads(line) for line in cache_file.read_text().splitlines()]
+    assert len(rows) == 1
+    assert first == second == [rows[0]["translation"]] * 2
 
 
 class CountingTranslator(Translator):

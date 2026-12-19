@@ -9,6 +9,44 @@ from __future__ import annotations
 import re
 import statistics
 from dataclasses import replace
+from datetime import date
+
+_PUBLICATION_DATE_RE = re.compile(
+    r"\s*(Received|Accepted|Published(?:\s+online)?)\s*:\s*"
+    r"([0-9]{1,2})\s+([A-Za-z]+)\s+([0-9]{4})\s*",
+    re.IGNORECASE,
+)
+_PUBLICATION_MONTHS = {
+    name: number
+    for number, name in enumerate(
+        ("january", "february", "march", "april", "may", "june", "july",
+         "august", "september", "october", "november", "december"),
+        1,
+    )
+}
+_PUBLICATION_DATE_LABELS = {
+    "received": "收稿日期",
+    "accepted": "接收日期",
+    "published": "发表日期",
+    "published online": "在线发表日期",
+}
+
+
+def publication_date_translation(text: str) -> str | None:
+    """Translate a complete journal date field using the source calendar values."""
+    match = _PUBLICATION_DATE_RE.fullmatch(text)
+    if match is None:
+        return None
+    label, day, month_name, year = match.groups()
+    month = _PUBLICATION_MONTHS.get(month_name.lower())
+    if month is None:
+        return None
+    try:
+        value = date(int(year), month, int(day))
+    except ValueError:
+        return None
+    label = _PUBLICATION_DATE_LABELS[" ".join(label.lower().split())]
+    return f"{label}：{value.year}年{value.month}月{value.day}日"
 
 
 def is_nature_document(document: object) -> bool:
@@ -183,6 +221,12 @@ def apply_nature_block_roles(blocks: list, page: object, page_index: int) -> Non
         # Printed journal URLs can contain a space after the scheme. Keep
         # their canonical address in the protected token and copied output.
         block.text = re.sub(r"(?i)(https?://)\s+(?=[A-Za-z0-9])", r"\1", block.text)
+        if publication_date_translation(block.text) is not None:
+            block.no_merge = True
+            block.nowrap = True
+            block.preserve_position = True
+            block.fixed_translation_font_size = block.font_size
+            continue
         plain = re.sub(r"⟦[^⟧]*⟧", " ", block.text)
         names = re.findall(r"\b[A-Z][a-z]+\s+[A-Z][A-Za-z-]+", plain)
         lower_words = re.findall(r"\b[a-z]{3,}\b", plain)

@@ -3,8 +3,13 @@
 import fitz
 import pytest
 
+from pdf_zh_translator.journal_layout import publication_date_translation
 from pdf_zh_translator.layout_profiles import detect_layout_profile
-from pdf_zh_translator.pdf_layout import prepare_translation_units, requested_translation_font_size
+from pdf_zh_translator.pdf_layout import (
+    _restore_unit_translation,
+    prepare_translation_units,
+    requested_translation_font_size,
+)
 
 
 @pytest.fixture
@@ -44,6 +49,17 @@ def test_nature_front_page_separates_title_and_preserves_doi(nature_document):
     assert "Article" not in title[0].text
     assert "doi.org" not in title[0].text
     assert not any("doi.org" in block.text for block, _, _ in units)
+
+
+def test_nature_publication_date_uses_source_calendar_values(nature_document):
+    nature_document[0].insert_text((40, 180), "Received: 3 November 2024", fontsize=8)
+    units, _, _ = prepare_translation_units(nature_document, preserve_graphics_text=True)
+    block = next(block for block, _, _ in units if "Received:" in block.text)
+    assert block.no_merge and block.preserve_position and block.nowrap
+    assert _restore_unit_translation("收稿日期：3年11月2024日", {}, block) == (
+        "收稿日期：2024年11月3日", [],
+    )
+    assert publication_date_translation("Received: 31 November 2024") is None
 
 
 def test_nature_byline_is_preserved_below_long_title(nature_document):
