@@ -5171,6 +5171,10 @@ def _looks_like_reference_author_line(text: str) -> bool:
     compact = " ".join(text.split()).strip()
     if len(compact) > 90:
         return False
+    # Spaced initials can resemble a lettered appendix heading when a
+    # two-column reference wraps before the title.
+    if re.match(r"^(?:[A-Z]\.\s+){2,4}[A-Z][A-Za-z'’-]+\b", compact):
+        return True
     # Some two-column bibliographies wrap the entry title onto the next line,
     # leaving an author-only lead followed by the publication year.  The
     # leading initial also resembles an appendix marker (``Z. Chen ...``), so
@@ -7143,6 +7147,12 @@ def _restore_unit_translation(
         preserve_indices=block.preserved_math_placeholders if block is not None else (),
     )
     cleaned = clean_translation(restored)
+    if block is not None and _CJK_DETECT_RE.search(cleaned):
+        from .journal_layout import publication_date_translation
+
+        date_field = publication_date_translation(strip_sentinels(block.text))
+        if date_field is not None:
+            cleaned = date_field
     if block is not None and block.preserved_math_placeholders:
         # Separate source formula runs stay separate after translators or the
         # spacing normalizer collapse their two-space boundary. Otherwise the
@@ -8171,8 +8181,31 @@ def _extract_formula_fragments(
     return fragments[:20]
 
 
+# Adobe Glyph List private-use characters used by legacy TeX and Symbol fonts.
+_LEGACY_MATH_GLYPHS = str.maketrans(
+    dict(zip(
+        range(0xF8E5, 0xF8FF),
+        "⎯│⎯®©™⎛⎜⎝⎡⎢⎣⎧⎨⎩⎪⎮⎞⎟⎠⎤⎥⎦⎫⎬⎭",
+    ))
+)
+
+
+def _portable_formula_glyphs(text: str) -> str:
+    # Font subsets often cannot encode selectors and invisible controls.
+    return "".join(
+        character
+        for character in text.translate(_LEGACY_MATH_GLYPHS)
+        if character == "\u00ad"
+        or (
+            not ("\ufe00" <= character <= "\ufe0f")
+            and not ("\U000e0100" <= character <= "\U000e01ef")
+            and unicodedata.category(character) not in {"Cf", "Cn"}
+        )
+    )
+
+
 def _normalize_formula_fragment_for_compare(text: str) -> str:
-    compact = re.sub(r"\s+", "", text)
+    compact = re.sub(r"\s+", "", _portable_formula_glyphs(text))
     return (
         compact.replace("：", ":")
         .replace("，", ",")
@@ -8319,7 +8352,7 @@ def _normalize_formula_accessibility_text(text: str) -> str:
     untouched source raster. Normalise the Unicode minus as well so copied
     expressions and QA signatures use the same stable ASCII spelling.
     """
-    return unicodedata.normalize("NFKC", text).replace("−", "-")
+    return unicodedata.normalize("NFKC", _portable_formula_glyphs(text)).replace("−", "-")
 
 
 def _inline_formula_anchor_fragments(blocks: Sequence[TextBlock]) -> List[str]:
@@ -9394,6 +9427,54 @@ def _attach_unowned_equation_row_keepouts(
         block.keepout_bboxes = list(dict.fromkeys([*(block.keepout_bboxes or []), row]))
 
 
+def _preserve_display_equation_connectors(
+    blocks: Sequence[TextBlock], equation_regions: Dict[int, List[BBox]],
+) -> None:
+    connectors = {"and", "or", "where", "with", "for", "if", "otherwise", "for any", "for all"}
+    by_page: Dict[int, List[Tuple[TextBlock, str]]] = {}
+    for block in blocks:
+        if block.page_index in equation_regions and block.should_translate:
+            text = " ".join(strip_sentinels(block.text).split()).rstrip(",;:").casefold()
+            by_page.setdefault(block.page_index, []).append((block, text))
+
+    for page_index, page_blocks in by_page.items():
+        for block, text in page_blocks:
+            if (
+                text not in connectors
+                or block.block_type not in {"body", "formula_prose"}
+                or block.source_lines != 1
+                or block.formula_anchors
+            ):
+                continue
+            x0, y0, x1, y1 = block.bbox
+            for region in equation_regions[page_index]:
+                left, top, right, bottom = region
+                row_height = min(y1 - y0, bottom - top)
+                if (
+                    x0 < left + (4.0 if text == "where" else -2.0)
+                    or x1 > right + 2.0
+                    or min(y1, bottom) - max(y0, top) < 0.60 * max(1.0, row_height)
+                ):
+                    continue
+                if any(
+                    other is not block
+                    and other_text not in connectors
+                    and other.bbox[0] < right - 1.0
+                    and other.bbox[2] > left + 1.0
+                    and min(other.bbox[3], bottom) - max(other.bbox[1], top)
+                    >= 0.45 * max(1.0, min(other.bbox[3] - other.bbox[1], bottom - top))
+                    for other, other_text in page_blocks
+                ):
+                    continue
+                block.block_type = "equation"
+                block._equation_zone = True
+                block.should_translate = False
+                block.preserve_position = True
+                block.no_merge = True
+                block.nowrap = True
+                break
+
+
 def prepare_translation_units(
     document: object,
     preserve_graphics_text: bool = False,
@@ -9459,6 +9540,7 @@ def prepare_translation_units(
                     [block for block in raw_blocks if block.page_index == page_index],
                     document[page_index],
                 )
+    _preserve_display_equation_connectors(raw_blocks, display_equation_regions)
     piecewise_equation_regions = _piecewise_display_equation_regions(
         raw_blocks,
         display_equation_regions,
@@ -10059,6 +10141,13 @@ def _attach_inline_formula_rule_vectors(
     blocks: Sequence[TextBlock],
 ) -> None:
     """Give movable formulas ownership of nearby fraction and radical rules."""
+    if not any(block.flow_inline_math and block.source_math_atom_groups for block in blocks):
+        return
+    link_rects = [
+        rect
+        for link in _page_links_for_restore(page)
+        if (rect := link.get("from")) is not None and not rect.is_empty and not rect.is_infinite
+    ]
     rules: List[BBox] = []
     for drawing in _page_drawings(page):
         rect = drawing.get("rect")
@@ -10072,8 +10161,18 @@ def _attach_inline_formula_rule_vectors(
         )
         width = bbox[2] - bbox[0]
         height = bbox[3] - bbox[1]
-        if 8.0 <= width <= 180.0 and height <= 1.5:
-            rules.append(bbox)
+        if not (8.0 <= width <= 180.0 and height <= 1.5):
+            continue
+        center_y = (bbox[1] + bbox[3]) / 2.0
+        if any(
+            link.x0 - 2.0 <= bbox[0]
+            and bbox[2] <= link.x1 + 2.0
+            and width >= 0.60 * link.width
+            and link.y0 + 0.55 * link.height <= center_y <= link.y1 + 2.5
+            for link in link_rects
+        ):
+            continue
+        rules.append(bbox)
     if not rules:
         return
     radical_ink_bboxes = _cmex_radical_ink_bboxes(page)
@@ -15997,7 +16096,10 @@ def _is_bibliography_context(block: TextBlock, all_blocks: List[TextBlock]) -> b
             _bibliography_heading_size,
         ):
             _bibliography_ended = True
-        elif not _looks_like_reference_entry_text(raw_text):
+        elif not (
+            _looks_like_reference_entry_text(raw_text)
+            or _looks_like_reference_author_line(raw_text)
+        ):
             # Fallback: bold section headings also end the range.
             bib_size_threshold = max(_bibliography_heading_size * 0.92, 10.5)
             if block.bold and block.font_size >= bib_size_threshold:
@@ -17965,14 +18067,15 @@ def mark_equation_blocks(records: Sequence[_RawBlockRec]) -> List[bool]:
 
 
 _PSEUDOCODE_STEP_RE = re.compile(r"^\s*\d{1,2}:\s*\S", re.MULTILINE)
-_ALGORITHM_TITLE_RE = re.compile(r"^\s*Algorithm\s+\d+\b", re.IGNORECASE)
+# Greek symbols can follow the number directly when PDF extraction drops a space.
+_ALGORITHM_TITLE_RE = re.compile(r"^\s*Algorithm\s+\d+(?![\dA-Za-z_])", re.IGNORECASE)
 _ALGORITHM_PROSE_REFERENCE_RE = re.compile(
     r"^\s*Algorithm\s+\d+\s+(?:implements?|describes?|shows?|presents?|"
     r"summari[sz]es?|outlines?|uses?|provides?|reports?|evaluates?|is|can|will)\b",
     re.IGNORECASE,
 )
-_ALGORITHM_IO_RE = re.compile(r"\b(?:Require|Ensure|Input|Output)\s*:", re.IGNORECASE)
-_ALGORITHM_IO_LINE_RE = re.compile(r"^(?:Require|Ensure|Input|Output)\s*:", re.IGNORECASE)
+_ALGORITHM_IO_RE = re.compile(r"\b(?:Requires?|Ensures?|Inputs?|Outputs?)\s*:", re.IGNORECASE)
+_ALGORITHM_IO_LINE_RE = re.compile(r"^(?:Requires?|Ensures?|Inputs?|Outputs?)\s*:", re.IGNORECASE)
 _PROSE_STOPWORD_RE = re.compile(
     r"\b(?:the|of|to|and|in|that|is|for|we|with|as|are|on|this|by|be|from|it|"
     r"an|which|or|was|were|these|their|also|can|our|not|have|has)\b",
@@ -17980,7 +18083,8 @@ _PROSE_STOPWORD_RE = re.compile(
 )
 _ALGORITHM_STAGE_RE = re.compile(r"^\s*(?:Stage|Phase)\s+\d+\s*:", re.IGNORECASE)
 _CODE_FONT_RE = re.compile(
-    r"(?:Inconsolata|Courier|Mono|NimbusMon|Typewriter|Consolas|Menlo|CMTT|CMRTypewriter)",
+    r"(?:Inconsolata|Courier|Mono|NimbusMon|Typewriter|Consolas|Menlo|CMTT|CMRTypewriter|"
+    r"SFTT|TXTT|PXTT|PCrr)",
     re.IGNORECASE,
 )
 _CODE_LINE_RE = re.compile(
