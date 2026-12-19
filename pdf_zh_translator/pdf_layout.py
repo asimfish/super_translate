@@ -9444,6 +9444,8 @@ def _preserve_display_equation_connectors(
                 or block.block_type not in {"body", "formula_prose"}
                 or block.source_lines != 1
                 or block.formula_anchors
+                # Extraction already reserved this exact box for translated prose.
+                or block.bbox in (block.keepout_bboxes or ())
             ):
                 continue
             x0, y0, x1, y1 = block.bbox

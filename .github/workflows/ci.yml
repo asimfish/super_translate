@@ -58,6 +58,8 @@ jobs:
           tests/test_issue_reference_classification.py
           tests/test_formula_accessibility_rows.py
           tests/test_skill_helper_contract.py
+          tests/test_publisher_layout_regressions.py
+          tests/test_golden_pages.py::test_ddpm_display_formula_explanation_connectors_remain_translatable
 
   zotero:
     runs-on: ubuntu-latest
